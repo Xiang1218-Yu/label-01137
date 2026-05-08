@@ -44,8 +44,14 @@ bool Server::init() {
     
     // 初始化连接池（使用内存池）
     ConnectionManager::getInstance().init(
-        config_.maxConnections / 10,  // 预创建10%的连接对象
+        config_.maxConnections / 10,
         bufferPool_.get()
+    );
+    
+    ConnectionManager::getInstance().setEpollRemoveCallback(
+        [this](int fd) {
+            epoll_->remove(fd);
+        }
     );
     
     // 创建监听 socket
@@ -172,44 +178,35 @@ void Server::handleConnection(int fd, uint32_t events) {
         return;
     }
     
-    // 检查错误事件
     if (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
         LOG_DEBUG("Connection error/hangup, fd=" + std::to_string(fd));
-        epoll_->remove(fd);
         ConnectionManager::getInstance().removeConnection(fd);
         return;
     }
     
-    // 处理可读事件
     if (events & EPOLLIN) {
         ssize_t n = conn->read();
         
         if (n < 0) {
-            epoll_->remove(fd);
             ConnectionManager::getInstance().removeConnection(fd);
             return;
         }
         
         if (n == 0) {
-            // 对端关闭
-            epoll_->remove(fd);
             ConnectionManager::getInstance().removeConnection(fd);
             return;
         }
         
-        // 提交到线程池处理
-        auto connPtr = conn;  // 延长生命周期
+        auto connPtr = conn;
         threadPool_->execute([this, connPtr]() {
             processRequest(connPtr);
         });
     }
     
-    // 处理可写事件
     if (events & EPOLLOUT) {
         if (conn->hasDataToSend()) {
             ssize_t n = conn->flush();
             if (n < 0) {
-                epoll_->remove(fd);
                 ConnectionManager::getInstance().removeConnection(fd);
             }
         }

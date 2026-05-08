@@ -3,6 +3,7 @@
 #include <sys/socket.h>
 #include <cerrno>
 #include <cstring>
+#include <memory>
 
 namespace hcs {
 
@@ -76,47 +77,47 @@ void Connection::reset() {
 ssize_t Connection::read() {
     ssize_t totalRead = 0;
     
-    // 使用池化缓冲区或临时缓冲区
-    char* buffer = poolBuffer_ ? poolBuffer_ : new char[BUFFER_SIZE];
-    size_t bufSize = poolBuffer_ ? poolBufferSize_ : BUFFER_SIZE;
+    std::unique_ptr<char[]> tempBuffer;
+    char* buffer = poolBuffer_;
+    size_t bufSize = poolBufferSize_;
     
-    // 边缘触发模式下需要一次性读完所有数据
+    if (!poolBuffer_) {
+        tempBuffer = std::make_unique<char[]>(BUFFER_SIZE);
+        buffer = tempBuffer.get();
+        bufSize = BUFFER_SIZE;
+    }
+    
     while (true) {
         ssize_t n = ::recv(fd_, buffer, bufSize, 0);
         
         if (n > 0) {
-            readBuffer_.append(buffer, n);
+            try {
+                readBuffer_.append(buffer, n);
+            } catch (...) {
+                LOG_ERROR("Failed to append to read buffer, possible out of memory");
+                return -1;
+            }
             totalRead += n;
             bytesReceived_ += n;
             updateLastActiveTime();
             
-            // 更新全局统计
             ConnectionManager::getInstance().addBytesReceived(n);
         } else if (n == 0) {
-            // 对端关闭连接
             LOG_DEBUG("Connection closed by peer: fd=" + std::to_string(fd_));
             state_.store(ConnectionState::CLOSING, std::memory_order_release);
-            
-            if (!poolBuffer_) delete[] buffer;
             return 0;
         } else {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                // 没有更多数据可读
                 break;
             } else if (errno == EINTR) {
-                // 被信号中断，继续读
                 continue;
             } else {
-                // 读取错误
                 LOG_ERROR("Read error on fd=" + std::to_string(fd_) + 
                           ": " + std::string(strerror(errno)));
-                if (!poolBuffer_) delete[] buffer;
                 return -1;
             }
         }
     }
-    
-    if (!poolBuffer_) delete[] buffer;
     
     if (totalRead > 0) {
         LOG_DEBUG("Connection read: fd=" + std::to_string(fd_) + 
@@ -282,10 +283,13 @@ void ConnectionManager::init(size_t poolSize, BufferPool* bufferPool) {
     LOG_INFO("ConnectionManager initialized with pool size=" + std::to_string(poolSize));
 }
 
+void ConnectionManager::setEpollRemoveCallback(std::function<void(int)> callback) {
+    epollRemoveCallback_ = std::move(callback);
+}
+
 ConnectionPtr ConnectionManager::createConnection(int fd, const std::string& addr, uint16_t port) {
     ConnectionPtr conn;
     
-    // 从池获取连接对象
     if (pool_) {
         conn = pool_->acquire();
     } else {
@@ -319,6 +323,10 @@ ConnectionPtr ConnectionManager::getConnection(int fd) {
 void ConnectionManager::removeConnection(int fd) {
     ConnectionPtr conn;
     
+    if (epollRemoveCallback_) {
+        epollRemoveCallback_(fd);
+    }
+    
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = connections_.find(fd);
@@ -331,7 +339,6 @@ void ConnectionManager::removeConnection(int fd) {
     if (conn) {
         conn->close();
         
-        // 归还到池
         if (pool_) {
             pool_->release(conn);
         }
@@ -403,8 +410,22 @@ size_t ConnectionManager::cleanupTimeoutConnections(double timeoutSeconds) {
 }
 
 void ConnectionManager::closeAll() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<int> fds;
     
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& pair : connections_) {
+            fds.push_back(pair.first);
+        }
+    }
+    
+    if (epollRemoveCallback_) {
+        for (int fd : fds) {
+            epollRemoveCallback_(fd);
+        }
+    }
+    
+    std::lock_guard<std::mutex> lock(mutex_);
     for (auto& pair : connections_) {
         pair.second->close();
         if (pool_) {

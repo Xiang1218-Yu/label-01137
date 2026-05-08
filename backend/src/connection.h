@@ -9,6 +9,7 @@
 #include <queue>
 #include <mutex>
 #include <vector>
+#include <functional>
 #include "memory_pool.h"
 #include "logger.h"
 
@@ -283,9 +284,8 @@ public:
      */
     void init(size_t poolSize, BufferPool* bufferPool);
     
-    /**
-     * 创建新连接（从池获取）
-     */
+    void setEpollRemoveCallback(std::function<void(int)> callback);
+    
     ConnectionPtr createConnection(int fd, const std::string& addr, uint16_t port);
     
     /**
@@ -333,6 +333,8 @@ private:
     std::atomic<size_t> totalConnections_{0};
     std::atomic<size_t> bytesReceived_{0};
     std::atomic<size_t> bytesSent_{0};
+    
+    std::function<void(int)> epollRemoveCallback_;
 };
 
 } // namespace hcs
