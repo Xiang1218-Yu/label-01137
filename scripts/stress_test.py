@@ -5,6 +5,15 @@
 
 使用方法:
     python3 stress_test.py [--concurrency 100] [--requests 1000] [--url URL]
+
+注意:
+    - 并发数建议设置在合理范围内 (推荐 50-500)
+    - 过高的并发数会导致客户端内存压力过大
+    - 对于 10000+ 并发测试，建议使用专业工具:
+      * wrk: https://github.com/wg/wrk
+      * hey: https://github.com/rakyll/hey
+      * locust: https://locust.io/
+      * 或使用 asyncio + aiohttp (见文档)
 """
 
 import argparse
@@ -19,6 +28,10 @@ from typing import List
 from statistics import mean, median
 from collections import Counter
 import threading
+import warnings
+
+MAX_SAFE_CONCURRENCY = 2000
+RECOMMENDED_MAX_CONCURRENCY = 500
 
 
 @dataclass
@@ -187,7 +200,14 @@ class StressTest:
         print(f"  目标URL:    \033[32m{self.url}\033[0m")
         print()
         
-        # 获取测试前统计
+        if self.concurrency > RECOMMENDED_MAX_CONCURRENCY:
+            estimated_memory = self.concurrency * 8  # 每个线程约 8MB
+            print(f"\033[33m警告: 并发数 {self.concurrency} 超过推荐值 {RECOMMENDED_MAX_CONCURRENCY}")
+            print(f"      过高的并发数可能导致客户端内存压力过大")
+            print(f"      预计内存占用: ~{estimated_memory}MB ({estimated_memory / 1024:.1f}GB)")
+            print(f"      建议: 对于 10000+ 并发测试，请使用专业工具如 wrk, hey 或 locust\033[0m")
+            print()
+        
         print("获取测试前统计...")
         try:
             with urllib.request.urlopen("http://localhost:8080/api/stats", timeout=5) as resp:
@@ -199,36 +219,40 @@ class StressTest:
         print("开始压力测试...")
         print()
         
-        # 记录开始时间
         self.stats.start_time = time.perf_counter()
         
-        # 使用线程池执行
+        batch_size = min(self.concurrency * 10, 1000)
+        
         with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
-            futures = [executor.submit(self.worker, i) for i in range(self.total_requests)]
-            
-            # 进度监控
-            while self.completed < self.total_requests:
+            for batch_start in range(0, self.total_requests, batch_size):
+                batch_end = min(batch_start + batch_size, self.total_requests)
+                futures = []
+                
+                for i in range(batch_start, batch_end):
+                    futures.append(executor.submit(self.worker, i))
+                
+                for future in as_completed(futures):
+                    try:
+                        future.result()
+                    except Exception as e:
+                        pass
+                    
+                    if self.completed % 100 == 0:
+                        self.print_progress()
+                
                 self.print_progress()
-                time.sleep(0.1)
-            
-            # 等待所有任务完成
-            for future in as_completed(futures):
-                pass
         
         self.print_progress()
-        print()  # 换行
+        print()
         
-        # 记录结束时间
         self.stats.end_time = time.perf_counter()
         
-        # 获取测试后统计
         try:
             with urllib.request.urlopen("http://localhost:8080/api/stats", timeout=5) as resp:
                 after_stats = json.loads(resp.read().decode('utf-8'))
         except:
             after_stats = {"current": {"connections": {}}}
         
-        # 打印结果
         self.print_results(before_stats, after_stats)
     
     def format_bytes(self, bytes_val: int) -> str:
@@ -318,11 +342,28 @@ class StressTest:
 
 def main():
     parser = argparse.ArgumentParser(description='高并发压力测试工具')
-    parser.add_argument('-c', '--concurrency', type=int, default=100, help='并发数 (默认: 100)')
+    parser.add_argument('-c', '--concurrency', type=int, default=100, 
+                        help=f'并发数 (默认: 100, 最大: {MAX_SAFE_CONCURRENCY})')
     parser.add_argument('-n', '--requests', type=int, default=1000, help='总请求数 (默认: 1000)')
     parser.add_argument('-u', '--url', type=str, default='http://localhost:8080/api/test', help='目标URL')
+    parser.add_argument('--force', action='store_true', 
+                        help=f'允许超过最大安全并发数 {MAX_SAFE_CONCURRENCY}')
     
     args = parser.parse_args()
+    
+    if args.concurrency <= 0:
+        print(f"\033[31m错误: 并发数必须大于 0\033[0m")
+        sys.exit(1)
+    
+    if args.requests <= 0:
+        print(f"\033[31m错误: 请求数必须大于 0\033[0m")
+        sys.exit(1)
+    
+    if args.concurrency > MAX_SAFE_CONCURRENCY and not args.force:
+        print(f"\033[31m错误: 并发数 {args.concurrency} 超过最大安全限制 {MAX_SAFE_CONCURRENCY}")
+        print(f"      使用 --force 参数可强制使用，但可能导致客户端内存问题")
+        print(f"      推荐使用 {RECOMMENDED_MAX_CONCURRENCY} 以下的并发数\033[0m")
+        sys.exit(1)
     
     test = StressTest(
         url=args.url,
@@ -335,3 +376,50 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+
+"""
+================================================================================
+异步版本示例 (需要安装 aiohttp: pip install aiohttp)
+适用于 10000+ 并发测试，内存占用更低
+================================================================================
+
+import asyncio
+import aiohttp
+import time
+from typing import List
+
+async def send_request(session: aiohttp.ClientSession, url: str, request_id: int) -> dict:
+    start = time.perf_counter()
+    try:
+        payload = {"request": request_id, "timestamp": int(time.time() * 1000000)}
+        async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            await resp.read()
+            elapsed = (time.perf_counter() - start) * 1000
+            return {"success": resp.status == 200, "status": resp.status, "time": elapsed}
+    except Exception as e:
+        elapsed = (time.perf_counter() - start) * 1000
+        return {"success": False, "status": 0, "time": elapsed, "error": str(e)}
+
+async def run_async_stress_test(url: str, concurrency: int, total_requests: int):
+    connector = aiohttp.TCPConnector(limit=concurrency, limit_per_host=concurrency)
+    async with aiohttp.ClientSession(connector=connector) as session:
+        semaphore = asyncio.Semaphore(concurrency)
+        
+        async def bounded_request(request_id: int):
+            async with semaphore:
+                return await send_request(session, url, request_id)
+        
+        tasks = [bounded_request(i) for i in range(total_requests)]
+        results = await asyncio.gather(*tasks)
+        
+        success = sum(1 for r in results if r["success"])
+        print(f"成功: {success}/{total_requests}")
+
+if __name__ == '__main__':
+    asyncio.run(run_async_stress_test(
+        url="http://localhost:8080/api/test",
+        concurrency=10000,  # 可以安全使用 10000+ 并发
+        total_requests=100000
+    ))
+"""
