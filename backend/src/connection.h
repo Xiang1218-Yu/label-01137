@@ -266,6 +266,8 @@ private:
     std::atomic<size_t> misses_{0};
 };
 
+class EpollManager;
+
 /**
  * 连接管理器
  * 管理所有活跃连接，集成连接池
@@ -282,6 +284,11 @@ public:
      * 初始化连接池
      */
     void init(size_t poolSize, BufferPool* bufferPool);
+    
+    /**
+     * 设置 EpollManager（用于自动清理 epoll 事件）
+     */
+    void setEpollManager(EpollManager* epollManager);
     
     /**
      * 创建新连接（从池获取）
@@ -329,6 +336,7 @@ private:
     mutable std::mutex mutex_;
     
     std::unique_ptr<ConnectionPool> pool_;
+    EpollManager* epollManager_{nullptr};
     
     std::atomic<size_t> totalConnections_{0};
     std::atomic<size_t> bytesReceived_{0};
